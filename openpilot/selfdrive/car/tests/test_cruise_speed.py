@@ -1,4 +1,5 @@
 import itertools
+from unittest.mock import patch
 import numpy as np
 
 from openpilot.common.test import OpenpilotTestCase
@@ -146,3 +147,25 @@ class TestVCruiseHelper(OpenpilotTestCase):
       self.enable(float(v_ego))
       assert V_CRUISE_INITIAL <= self.v_cruise_helper.v_cruise_kph <= V_CRUISE_MAX
       assert self.v_cruise_helper.v_cruise_initialized
+
+
+class TestGmConventionalCruise(OpenpilotTestCase):
+  def setup_method(self):
+    self.enterContext(patch("openpilot.selfdrive.car.cruise.GMFlags", CC_LONG=8))
+    self.helper = VCruiseHelper(car.CarParams(brand="gm", flags=8, pcmCruise=True))
+
+  def test_resume_without_a_previous_speed_uses_initial_speed(self):
+    state = car.CarState(vEgo=15, cruiseState={"available": True, "speed": 22})
+    self.helper.update_v_cruise(state, enabled=False, is_metric=True)
+    self.helper.initialize_v_cruise(state, V_CRUISE_INITIAL, resume_prev_button=True)
+    assert self.helper.v_cruise_kph == 54
+
+  def test_resume_uses_previous_openpilot_speed(self):
+    state = car.CarState(vEgo=15, cruiseState={"available": True, "speed": 22})
+    self.helper.initialize_v_cruise(state, V_CRUISE_INITIAL)
+    state.vEgo = 20
+    self.helper.update_v_cruise(state, enabled=False, is_metric=True)
+    self.helper.initialize_v_cruise(state, V_CRUISE_INITIAL, resume_prev_button=True)
+    assert self.helper.v_cruise_kph == 54
+    self.helper.initialize_v_cruise(state, V_CRUISE_INITIAL)
+    assert self.helper.v_cruise_kph == 72

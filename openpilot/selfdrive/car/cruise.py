@@ -1,6 +1,7 @@
 import math
 import numpy as np
 
+from opendbc.car.gm.values import GMFlags
 from opendbc.car.structs import car
 from openpilot.common.constants import CV
 
@@ -27,9 +28,14 @@ CRUISE_INTERVAL_SIGN = {
 }
 
 
+def is_gm_cc_long(CP: car.CarParams) -> bool:
+  return CP.brand == "gm" and bool(CP.flags & getattr(GMFlags, "CC_LONG", 0))
+
+
 class VCruiseHelper:
   def __init__(self, CP):
     self.CP = CP
+    self.gm_cc_long = is_gm_cc_long(CP)
     self.v_cruise_kph = V_CRUISE_UNSET
     self.v_cruise_cluster_kph = V_CRUISE_UNSET
     self.v_cruise_kph_last = 0
@@ -44,7 +50,7 @@ class VCruiseHelper:
     self.v_cruise_kph_last = self.v_cruise_kph
 
     if CS.cruiseState.available:
-      if not self.CP.pcmCruise:
+      if self.gm_cc_long or not self.CP.pcmCruise:
         # if stock cruise is completely disabled, then we can use our own set speed logic
         self._update_v_cruise_non_pcm(CS, enabled, is_metric)
         self.v_cruise_cluster_kph = self.v_cruise_kph
@@ -122,12 +128,13 @@ class VCruiseHelper:
         self.button_timers[b.type.raw] = 1 if b.pressed else 0
         self.button_change_states[b.type.raw] = {"standstill": CS.cruiseState.standstill, "enabled": enabled}
 
-  def initialize_v_cruise(self, CS, initial_speed: int) -> None:
-    # initializing is handled by the PCM
-    if self.CP.pcmCruise:
+  def initialize_v_cruise(self, CS, initial_speed: int, resume_prev_button: bool = False) -> None:
+    # Initialize our own speed when GM uses the PCM only for engagement.
+    if self.CP.pcmCruise and not self.gm_cc_long:
       return
 
-    if any(b.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for b in CS.buttonEvents) and self.v_cruise_initialized:
+    resume_button = any(b.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for b in CS.buttonEvents)
+    if self.v_cruise_initialized and (resume_button or (self.gm_cc_long and resume_prev_button)):
       self.v_cruise_kph = self.v_cruise_kph_last
     else:
       self.v_cruise_kph = int(round(np.clip(max(CS.vEgo * CV.MS_TO_KPH, initial_speed), V_CRUISE_INITIAL, V_CRUISE_MAX)))

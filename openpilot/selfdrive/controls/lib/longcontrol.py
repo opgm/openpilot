@@ -1,8 +1,9 @@
 import numpy as np
+from opendbc.car.gm import values as gm
 from opendbc.car.structs import car
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N
-from openpilot.common.pid import PIDController
+from openpilot.common.pid import Gain, PIDController
 from openpilot.selfdrive.modeld.constants import ModelConstants
 
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
@@ -39,7 +40,15 @@ class LongControl:
   def __init__(self, CP):
     self.CP = CP
     self.long_control_state = LongCtrlState.off
-    self.pid = PIDController(0.0, (CP.longitudinalTuning.kiBP, CP.longitudinalTuning.kiV),
+    kp: Gain = 0.0
+    self.stopping_decel_rate = 1.0
+    if CP.brand == "gm":
+      if CP.flags & getattr(gm.GMFlags, "CC_LONG", 0):
+        kp = getattr(gm, "CC_LONG_KP", kp)
+        self.stopping_decel_rate = getattr(gm, "CC_LONG_STOPPING_DECEL_RATE", self.stopping_decel_rate)
+      elif CP.flags & getattr(gm.GMFlags, "PEDAL_LONG", 0):
+        self.stopping_decel_rate = getattr(gm, "PEDAL_LONG_STOPPING_DECEL_RATE", self.stopping_decel_rate)
+    self.pid = PIDController(kp, (CP.longitudinalTuning.kiBP, CP.longitudinalTuning.kiV),
                              rate=1 / DT_CTRL)
     self.last_output_accel = 0.0
 
@@ -62,7 +71,7 @@ class LongControl:
       if output_accel > self.CP.stopAccel:
         output_accel = min(output_accel, 0.0)
         # TODO: can we just go straight to stopAccel?
-        output_accel -= 1.0 * DT_CTRL  # m/s^2/s while trying to stop
+        output_accel -= self.stopping_decel_rate * DT_CTRL  # m/s^2/s while trying to stop
       self.reset()
 
     else:  # LongCtrlState.pid
