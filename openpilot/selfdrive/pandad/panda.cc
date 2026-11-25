@@ -7,14 +7,20 @@
 #include <vector>
 
 #include "openpilot/cereal/messaging/messaging.h"
+#include "common/hardware/hw.h"
 #include "common/swaglog.h"
 #include "common/util.h"
 
 const bool PANDAD_MAXOUT = getenv("PANDAD_MAXOUT") != nullptr;
 
 Panda::Panda(std::string serial) {
-  handle = std::make_unique<PandaSpiHandle>(serial);
-  LOGW("connected to %s over SPI", serial.c_str());
+  if (Hardware::get_device_type() == cereal::InitData::DeviceType::TICI) {
+    handle = std::make_unique<PandaUsbHandle>(serial);
+    LOGW("connected to %s over USB", serial.c_str());
+  } else {
+    handle = std::make_unique<PandaSpiHandle>(serial);
+    LOGW("connected to %s over SPI", serial.c_str());
+  }
 
   hw_type = get_hw_type();
   can_reset_communications();
@@ -25,6 +31,9 @@ std::string Panda::hw_serial() {
 }
 
 std::vector<std::string> Panda::list() {
+  if (Hardware::get_device_type() == cereal::InitData::DeviceType::TICI) {
+    return PandaUsbHandle::list();
+  }
   return PandaSpiHandle::list();
 }
 
@@ -76,13 +85,13 @@ void Panda::set_ir_pwr(uint16_t ir_pwr) {
 std::optional<health_t> Panda::get_state() {
   health_t health {0};
   int err = handle->control_read(0xd2, 0, 0, (unsigned char*)&health, sizeof(health));
-  return err >= 0 ? std::make_optional(health) : std::nullopt;
+  return err == static_cast<int>(sizeof(health)) ? std::make_optional(health) : std::nullopt;
 }
 
 std::optional<can_health_t> Panda::get_can_state(uint16_t can_number) {
   can_health_t can_health {0};
   int err = handle->control_read(0xc2, can_number, 0, (unsigned char*)&can_health, sizeof(can_health));
-  return err >= 0 ? std::make_optional(can_health) : std::nullopt;
+  return err == static_cast<int>(sizeof(can_health)) ? std::make_optional(can_health) : std::nullopt;
 }
 
 void Panda::set_loopback(bool loopback) {
@@ -99,6 +108,11 @@ std::optional<std::vector<uint8_t>> Panda::get_firmware_version() {
 
 bool Panda::up_to_date() {
   if (auto fw_sig = get_firmware_version()) {
+    if (Hardware::get_device_type() == cereal::InitData::DeviceType::TICI) {
+      const auto firmware = util::read_file("../../../panda_tici/board/obj/panda.bin.signed");
+      return firmware.size() >= fw_sig->size() &&
+             memcmp(firmware.data() + firmware.size() - fw_sig->size(), fw_sig->data(), fw_sig->size()) == 0;
+    }
     for (auto fn : { "panda.bin.signed", "panda_h7.bin.signed" }) {
       auto content = util::read_file(std::string("../../../panda/board/obj/") + fn);
       if (content.size() >= fw_sig->size() &&
@@ -190,6 +204,10 @@ bool Panda::can_receive(std::vector<can_frame>& out_vec) {
 
   int recv = handle->bulk_read(0x81, &receive_buffer[receive_buffer_size], RECV_SIZE);
 
+  if (recv < 0) {
+    return false;
+  }
+
   if (PANDAD_MAXOUT) {
     static uint8_t junk[RECV_SIZE];
     handle->bulk_read(0xab, junk, RECV_SIZE - recv);
@@ -208,9 +226,9 @@ void Panda::can_reset_communications() {
 }
 
 bool Panda::unpack_can_buffer(uint8_t *data, uint32_t &size, std::vector<can_frame> &out_vec) {
-  int pos = 0;
+  size_t pos = 0;
 
-  while (pos <= size - sizeof(can_header)) {
+  while (pos + sizeof(can_header) <= size) {
     can_header header;
     memcpy(&header, &data[pos], sizeof(can_header));
 

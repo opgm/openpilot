@@ -5,7 +5,7 @@ import threading
 import time
 
 from openpilot.cereal import messaging
-from openpilot.common.hardware import COMMA_HARDWARE
+from openpilot.common.hardware import COMMA_HARDWARE, HARDWARE
 from openpilot.common.realtime import Priority, config_realtime_process
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.layouts.main import MainLayout
@@ -28,11 +28,16 @@ def set_core_affinity(cores: set[int]):
 
 
 def main():
-  cores = {5, }
-  # above plannerd and radard. the threads it starts don't inherit that, so they can't hold off the renderer
-  config_realtime_process(0, Priority.CTRL_HIGH)
-  if COMMA_HARDWARE:
-    os.sched_setscheduler(0, os.SCHED_FIFO | os.SCHED_RESET_ON_FORK, os.sched_param(Priority.CTRL_HIGH))
+  tici = COMMA_HARDWARE and HARDWARE.get_device_type() == "tici"
+  cores = {0, 1, 2, 7} if tici else {5}
+  if tici:
+    # Tici's AGNOS keeps the display in the normal scheduling class.
+    os.nice(5)
+  else:
+    # The renderer's threads should not inherit its realtime priority.
+    config_realtime_process(0, Priority.CTRL_HIGH)
+    if COMMA_HARDWARE:
+      os.sched_setscheduler(0, os.SCHED_FIFO | os.SCHED_RESET_ON_FORK, os.sched_param(Priority.CTRL_HIGH))
   # a thread waiting for the GIL takes it from the one holding it after this long
   sys.setswitchinterval(0.001)
 

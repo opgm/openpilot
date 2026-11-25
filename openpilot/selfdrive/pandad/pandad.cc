@@ -351,7 +351,7 @@ void pandad_run(Panda *panda) {
   bool is_onroad = false;
 
   // Main loop: receive CAN first, then process lower priority panda and peripheral state.
-  while (!do_exit) {
+  while (!do_exit && panda->connected()) {
     can_recv(panda, &pm);
 
     // Process peripheral state at 20 Hz
@@ -394,6 +394,8 @@ void pandad_run(Panda *panda) {
     panda->set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
   }
 
+  // A USB unplug exits this process so the wrapper can wait for its return.
+  do_exit = true;
   send_thread.join();
 }
 

@@ -12,10 +12,31 @@ function agnos_init {
   # set success flag for current boot slot
   sudo abctl --set_success
 
-  # Check if AGNOS update is required
-  if [ "$(< /VERSION)" != "$AGNOS_VERSION" ]; then
+  local tici=0
+  local version_file=/VERSION
+  if [ -r /sys/firmware/devicetree/base/model ] &&
+     [ "$(tr -d '\0' < /sys/firmware/devicetree/base/model)" = "comma tici" ]; then
+    tici=1
+    if [ -r /OPGM_AGNOS_VERSION ]; then
+      version_file=/OPGM_AGNOS_VERSION
+    fi
+  fi
+
+  # The derivative keeps /VERSION for the stock installer. Use its own release
+  # stamp for upgrade decisions on the original C3.
+  if [ "$(< "$version_file")" != "$AGNOS_VERSION" ]; then
     AGNOS_PY="$DIR/openpilot/common/hardware/comma/agnos.py"
     MANIFEST="$DIR/openpilot/system/hardware/comma/agnos.json"
+    if ((tici)); then
+      # Stock C3 AGNOS can run its Python updater logic before the newer
+      # userspace and its graphical updater are available.
+      if ! python3 -u "$AGNOS_PY" --c3-bootstrap "$MANIFEST"; then
+        echo "C3 AGNOS update failed. See the launch log for details." >&2
+        return 1
+      fi
+      sudo reboot && exit 0
+      return 1
+    fi
     if "$AGNOS_PY" --verify "$MANIFEST"; then
       sudo reboot
     fi
@@ -23,6 +44,18 @@ function agnos_init {
       "$DIR/openpilot/common/hardware/comma/updater" "$AGNOS_PY" "$MANIFEST"
     done
   fi
+
+  if ((tici)); then
+    sudo mkdir -p /run/udev/rules.d
+    sudo tee /run/udev/rules.d/99-openpilot-tici-panda.rules >/dev/null <<'EOF'
+SUBSYSTEM=="usb", ATTR{idVendor}=="3801", ATTR{idProduct}=="ddcc|ddee", GROUP="comma", MODE="0660"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0483", ATTR{idProduct}=="df11", GROUP="comma", MODE="0660"
+EOF
+    sudo udevadm control --reload-rules
+    sudo timeout 5 udevadm trigger --subsystem-match=usb --attr-match=idVendor=3801
+    sudo timeout 5 udevadm trigger --subsystem-match=usb --attr-match=idVendor=0483 --attr-match=idProduct=df11
+  fi
+  return 0
 }
 
 function launch {
@@ -79,7 +112,10 @@ function launch {
 
   # hardware specific init
   if [ -f /AGNOS ]; then
-    agnos_init
+    agnos_init || {
+      tmux capture-pane -pq -S-1000 > /tmp/launch_log
+      return 1
+    }
   fi
 
   # write tmux scrollback to a file

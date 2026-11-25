@@ -2,9 +2,14 @@
 # simple pandad wrapper that updates the panda first
 import os
 import signal
+import struct
 import subprocess
+import time
+from pathlib import Path
 
+from opendbc import INCLUDE_PATH
 from panda import Panda, PandaDFU
+from panda.python.constants import compute_version_hash
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.common.hardware import HARDWARE
@@ -46,6 +51,36 @@ def flash_panda() -> None:
   cloudlog.warning("done flashing panda")
 
 
+def tici_panda_serial(firmware: Path) -> str | None:
+  # USB may take several seconds to enumerate. Pin the internal device rather
+  # than claiming an arbitrary Panda that happens to be attached.
+  usb = Path("/sys/bus/usb/devices/1-1.2")
+  try:
+    serial = (usb / "serial").read_text().strip()
+  except OSError:
+    return None
+  context, handle, _, bootstub = Panda.usb_connect(serial, claim=False, no_error=True)
+  if handle is None:
+    return None
+
+  try:
+    # Panda() configures the bus and heartbeat on connect. Check compatibility
+    # with read-only requests before letting the native daemon take ownership.
+    versions = handle.controlRead(Panda.REQUEST_IN, 0xdd, 0, 0, 8)
+    source = firmware.parents[2]
+    expected = struct.pack("<II", compute_version_hash(source / "board/health.h"),
+                           compute_version_hash(Path(INCLUDE_PATH) / "opendbc/safety/can.h"))
+    if bootstub or versions != expected:
+      raise RuntimeError("Tici Panda firmware has a different wire protocol")
+    signature = handle.controlRead(Panda.REQUEST_IN, 0xd3, 0, 0, 64) + handle.controlRead(Panda.REQUEST_IN, 0xd4, 0, 0, 64)
+    if signature != Panda.get_signature_from_firmware(firmware):
+      raise RuntimeError("Tici Panda firmware does not match this build")
+  finally:
+    handle.close()
+    context.close()
+  return serial
+
+
 def main() -> None:
   # signal pandad to close the relay and exit
   def signal_handler(signum, frame):
@@ -59,16 +94,23 @@ def main() -> None:
   do_exit = False
   signal.signal(signal.SIGINT, signal_handler)
 
-  # check health for lost heartbeat
-  try:
-    for s in Panda.list():
-      with Panda(s) as p:
-        health = p.health()
-        if p.is_internal() and health["heartbeat_lost"]:
-          Params().put_bool("PandaHeartbeatLost", True, block=True)
-          cloudlog.event("heartbeat lost", deviceState=health)
-  except Exception:
-    cloudlog.exception("pandad.uncaught_exception")
+  tici = HARDWARE.get_device_type() == "tici"
+  tici_firmware = Path(BASEDIR) / "panda_tici/board/obj/panda.bin.signed"
+  if tici:
+    if not tici_firmware.is_file():
+      cloudlog.error("Tici needs a matching STM32F4 Panda firmware build")
+      return
+  else:
+    # check health for lost heartbeat
+    try:
+      for s in Panda.list():
+        with Panda(s) as p:
+          health = p.health()
+          if p.is_internal() and health["heartbeat_lost"]:
+            Params().put_bool("PandaHeartbeatLost", True, block=True)
+            cloudlog.event("heartbeat lost", deviceState=health)
+    except Exception:
+      cloudlog.exception("pandad.uncaught_exception")
 
   count = 0
   while not do_exit:
@@ -76,17 +118,27 @@ def main() -> None:
       cloudlog.event("pandad.flash_and_connect", count=count)
       count += 1
 
-      HARDWARE.reset_internal_panda()
-      if not panda_ready():
-        flash_panda()
-        assert panda_ready(), "panda not ready after flashing"
+      args = ["./pandad"]
+      if tici:
+        serial = tici_panda_serial(tici_firmware)
+        if serial is None:
+          time.sleep(1)
+          continue
+        args.append(serial)
+      else:
+        HARDWARE.reset_internal_panda()
+        if not panda_ready():
+          flash_panda()
+          assert panda_ready(), "panda not ready after flashing"
 
       # run real pandad
       os.environ['MANAGER_DAEMON'] = 'pandad'
-      process = subprocess.Popen(["./pandad"], cwd=os.path.join(BASEDIR, "openpilot/selfdrive/pandad"))
+      process = subprocess.Popen(args, cwd=os.path.join(BASEDIR, "openpilot/selfdrive/pandad"))
       process.wait()
     except Exception:
       cloudlog.exception("pandad.uncaught_exception")
+      if tici:
+        time.sleep(1)
 
 
 if __name__ == "__main__":

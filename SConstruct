@@ -5,6 +5,7 @@ import sysconfig
 import platform
 import shlex
 import importlib
+from pathlib import Path
 import numpy as np
 import nanobind
 import eigen
@@ -58,6 +59,8 @@ assert arch in [
 ]
 
 pkg_names = ['acados', 'capnproto', 'ffmpeg', 'json11', 'ncurses', 'zstd']
+if arch != 'Darwin':
+  pkg_names.append('libusb')
 pkgs = [importlib.import_module(name) for name in pkg_names]
 acados = pkgs[pkg_names.index('acados')]
 ffmpeg = pkgs[pkg_names.index('ffmpeg')]
@@ -269,6 +272,10 @@ Export('messaging')
 
 # Build other submodules
 SConscript(['panda/SConscript'])
+device_model = Path('/sys/firmware/devicetree/base/model')
+is_tici = device_model.is_file() and device_model.read_bytes().rstrip(b'\x00\n') == b'comma tici'
+if is_tici or any(str(target).startswith('panda_tici/') for target in COMMAND_LINE_TARGETS):
+  SConscript('panda_tici/SConscript')
 
 # Build rednose library
 SConscript(['rednose_repo/rednose/SConscript'])
